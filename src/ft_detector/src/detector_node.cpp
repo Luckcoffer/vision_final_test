@@ -15,6 +15,8 @@
 #include <visualization_msgs/MarkerArray.h>
 #include <ft_detection/Detection.h>
 #include <ft_detection/DetectionFrame.h>
+#include <dynamic_reconfigure/server.h>
+#include <ft_detector/detectorConfig.h>
 
 class FtDetecor{
 public:
@@ -25,11 +27,16 @@ public:
         queue_size_ = pnh_.param<int>("queue_size", 2);
         debug_topic_ = pnh_.param<std::string>("debug_topic", "/ft/debug/image");
 
-        // HSV 阈值：默认值集中在 loadColorConfig()，可被 yaml / 命令行覆盖
-        loadColorConfig();
+        // ① 启动时先读一次 yaml（静默，日志由下面的 dynconf 回调统一打印）
+        loadColorConfig(false);
+        loadBarFilterConfig(false);
 
-        // 灯条粗筛阈值：默认值集中在 loadBarFilterConfig()
-        loadBarFilterConfig();
+        // ② 再挂 dynamic_reconfigure：其初值同样从 ~ 读取，所以等于 yaml 的值
+        //    setCallback 会立即触发一次，把生效值打印出来
+        dr_srv_.reset(new DrServer(pnh_));
+        dr_srv_->setCallback([this](const ft_detector::detectorConfig& cfg, uint32_t level) {
+            onDynParams(cfg, level);
+        });
 
         w_big_ = pnh_.param<float>("w_big", 0.235f);
         h_big_ = pnh_.param<float>("l_big", 0.127f);
@@ -246,25 +253,22 @@ private:
                 float avg_len = (a.length + b.length) * 0.5f;
 
                 //高度差(长边)
-                //max_height_diff
                 float h_diff = std::abs(a.length - b.length) / avg_len;
-                if (h_diff > 0.3) continue;
+                if (pair_max_h_diff_ > 0.0 && h_diff > pair_max_h_diff_) continue;
 
                 //角度差
-                //max_angle_diff
                 float a_diff = std::abs(a.angle - b.angle);
-                if (a_diff > 5.0) continue;
+                if (pair_max_a_diff_ > 0.0 && a_diff > pair_max_a_diff_) continue;
 
                 //中心高度差
-                //max_dy
                 float dy = std::abs(a.center.y - b.center.y) / avg_len;
-                if (dy > 0.5) continue;
+                if (pair_max_dy_ > 0.0 && dy > pair_max_dy_) continue;
 
                 //间距
-                //min_gap_ratio，max_gap_ratio
                 float gap = cv::norm(a.center - b.center);
                 float gap_ratio = gap / avg_len;
-                if (gap_ratio < 0.0 || gap_ratio > 4.5) continue;
+                if (pair_min_gap_ > 0.0 && gap_ratio < pair_min_gap_) continue;
+                if (pair_max_gap_ > 0.0 && gap_ratio > pair_max_gap_) continue;
 
                 //test
                 //ROS_INFO("1");
@@ -284,7 +288,7 @@ private:
 
                 // ---------- 6) 凸包 → 4 边形 ----------
                 std::vector<cv::Point2f> quad;
-                const double eps = 0.03 * cv::arcLength(hull, true);
+                const double eps = pair_approx_eps_ * cv::arcLength(hull, true);
                 cv::approxPolyDP(hull, quad, eps, true);
                 if (quad.size() != 4) continue;
 
@@ -302,7 +306,8 @@ private:
                 if (w < 1.0f || h < 1.0f) continue;
 
                 const double ar = static_cast<double>(h) / w;      // 装甲板大致 1:1 ~ 1:2
-                if (ar < 0.0 || ar > 2.5) continue;
+                if (pair_min_ar_ > 0.0 && ar < pair_min_ar_) continue;
+                if (pair_max_ar_ > 0.0 && ar > pair_max_ar_) continue;
                 //初步观察ar0.3可以作为大小装甲板的阈值，但这个并不可靠，不过考核静态已经够用了，不过我怀疑动态误差会加大，其实可以来个，距离误差表
                 int size = 0;
                 if(ar > 0.3){
@@ -313,7 +318,7 @@ private:
 
                 //ROS_INFO("5");
 
-                if (cv::contourArea(ordered) < 300.0) continue;
+                if (pair_min_area_ > 0.0 && cv::contourArea(ordered) < pair_min_area_) continue;
 
 
                 // ---------- 9) 记录 + 画红框 ----------
@@ -386,7 +391,10 @@ private:
                     //             cv::Scalar(255, 0, 255), 2);    
                 }        
                 double mean_err = sum / reproj.size();
-                ROS_INFO("reproj: mean=%.2f px, max=%.2f px", mean_err, max_err);
+                ROS_INFO_THROTTLE(1.0, "reproj: mean=%.2f px, max=%.2f px", mean_err, max_err);
+
+                // 位姿不可信就丢弃（0 = 关闭）
+                if (pair_max_reproj_ > 0.0 && mean_err > pair_max_reproj_) continue;
 
                 if(size == 0){
                     armors_small.push_back({size, is_red, {ordered[0], ordered[1], ordered[2], ordered[3]}, rvec, tvec, mean_err});
@@ -511,7 +519,8 @@ private:
     }
 
     // 读取全部 HSV 阈值；参数未提供时使用内置默认值（与原硬编码一致）
-    void loadColorConfig()
+    // verbose=false 时静默（启动阶段由 dynconf 回调统一打印）
+    void loadColorConfig(bool verbose = true)
     {
         red_ranges_.clear();
         blue_ranges_.clear();
@@ -522,6 +531,8 @@ private:
 
         blue_ranges_.resize(1);
         loadRange("blue", cv::Scalar(100, 120,  80), cv::Scalar(140, 255, 255), blue_ranges_[0]);
+
+        if (!verbose) return;
 
         for (size_t i = 0; i < red_ranges_.size(); ++i) {
             const auto& r = red_ranges_[i];
@@ -540,7 +551,7 @@ private:
     }
 
     // 读取灯条粗筛阈值；0 表示关闭该项检查（与旧的注释状态等价）
-    void loadBarFilterConfig()
+    void loadBarFilterConfig(bool verbose = true)
     {
         bar_min_area_      = pnh_.param<double>("bar_min_area",      10.0);
         bar_max_tilt_      = pnh_.param<double>("bar_max_tilt",      40.0);
@@ -549,9 +560,69 @@ private:
         bar_max_ratio_     = pnh_.param<double>("bar_max_ratio",      0.0);
         bar_min_fill_      = pnh_.param<double>("bar_min_fill",       0.0);
 
+        if (!verbose) return;
+
         ROS_INFO("bar filter: area>=%.1f  tilt<=%.1f  long>=%.1f  ratio=[%.2f,%.2f]  fill>=%.2f  (0=off)",
                  bar_min_area_, bar_max_tilt_, bar_min_long_side_,
                  bar_min_ratio_, bar_max_ratio_, bar_min_fill_);
+    }
+
+    // dynamic_reconfigure 回调：HSV / 粗筛 / 配对参数统一在这里生效
+    void onDynParams(const ft_detector::detectorConfig& cfg, uint32_t /*level*/)
+    {
+        // ---------- HSV ----------
+        red_ranges_.resize(2);
+        red_ranges_[0].first  = cv::Scalar(cfg.red1_h_lo, cfg.red1_s_lo, cfg.red1_v_lo);
+        red_ranges_[0].second = cv::Scalar(cfg.red1_h_hi, cfg.red1_s_hi, cfg.red1_v_hi);
+
+        red_ranges_[1].first  = cv::Scalar(cfg.red2_h_lo, cfg.red2_s_lo, cfg.red2_v_lo);
+        red_ranges_[1].second = cv::Scalar(cfg.red2_h_hi, cfg.red2_s_hi, cfg.red2_v_hi);
+
+        blue_ranges_.resize(1);
+        blue_ranges_[0].first  = cv::Scalar(cfg.blue_h_lo, cfg.blue_s_lo, cfg.blue_v_lo);
+        blue_ranges_[0].second = cv::Scalar(cfg.blue_h_hi, cfg.blue_s_hi, cfg.blue_v_hi);
+
+        // 上下界写反会让掩膜恒为空
+        auto chk = [](const cv::Scalar& lo, const cv::Scalar& hi, const char* tag) {
+            for (int i = 0; i < 3; ++i)
+                if (lo[i] > hi[i])
+                    ROS_WARN("%s 第 %d 通道 下界 %.0f > 上界 %.0f —— 掩膜将为空",
+                             tag, i, lo[i], hi[i]);
+        };
+        chk(red_ranges_[0].first, red_ranges_[0].second, "red1");
+        chk(red_ranges_[1].first, red_ranges_[1].second, "red2");
+        chk(blue_ranges_[0].first, blue_ranges_[0].second, "blue");
+
+        // ---------- 灯条粗筛 ----------
+        bar_min_area_ = cfg.bar_min_area;
+
+        // ---------- 灯条配对 ----------
+        pair_max_h_diff_ = cfg.max_height_diff;
+        pair_max_a_diff_ = cfg.max_angle_diff;
+        pair_max_dy_     = cfg.max_dy;
+        pair_min_gap_    = cfg.min_gap_ratio;
+        pair_max_gap_    = cfg.max_gap_ratio;
+        pair_min_ar_     = cfg.min_armor_ar;
+        pair_max_ar_     = cfg.max_armor_ar;
+        pair_min_area_   = cfg.min_armor_area;
+        pair_approx_eps_ = cfg.approx_eps_ratio;
+        pair_max_reproj_ = cfg.max_reproj_err;
+
+        ROS_INFO("cfg | red1:(%.0f,%.0f,%.0f)~(%.0f,%.0f,%.0f) "
+                 "red2:(%.0f,%.0f,%.0f)~(%.0f,%.0f,%.0f) "
+                 "blue:(%.0f,%.0f,%.0f)~(%.0f,%.0f,%.0f) | bar_area>=%.0f | "
+                 "pair h<=%.2f a<=%.1f dy<=%.2f gap=[%.2f,%.2f] ar=[%.2f,%.2f] area>=%.0f eps=%.3f reproj<=%.1f",
+                 red_ranges_[0].first[0],  red_ranges_[0].first[1],  red_ranges_[0].first[2],
+                 red_ranges_[0].second[0], red_ranges_[0].second[1], red_ranges_[0].second[2],
+                 red_ranges_[1].first[0],  red_ranges_[1].first[1],  red_ranges_[1].first[2],
+                 red_ranges_[1].second[0], red_ranges_[1].second[1], red_ranges_[1].second[2],
+                 blue_ranges_[0].first[0],  blue_ranges_[0].first[1],  blue_ranges_[0].first[2],
+                 blue_ranges_[0].second[0], blue_ranges_[0].second[1], blue_ranges_[0].second[2],
+                 bar_min_area_,
+                 pair_max_h_diff_, pair_max_a_diff_, pair_max_dy_,
+                 pair_min_gap_, pair_max_gap_,
+                 pair_min_ar_, pair_max_ar_,
+                 pair_min_area_, pair_approx_eps_, pair_max_reproj_);
     }
 
     //返回的是竖直的夹角，0~90
@@ -726,6 +797,16 @@ private:
     //=====灯条粗筛阈值（0 = 关闭该项）=====
     double bar_min_area_, bar_max_tilt_;
     double bar_min_long_side_, bar_min_ratio_, bar_max_ratio_, bar_min_fill_;
+
+    //=====dynamic_reconfigure 服务端=====
+    typedef dynamic_reconfigure::Server<ft_detector::detectorConfig> DrServer;
+    boost::shared_ptr<DrServer> dr_srv_;
+
+    //=====灯条配对参数（0 = 关闭该项）=====
+    double pair_max_h_diff_, pair_max_a_diff_, pair_max_dy_;
+    double pair_min_gap_, pair_max_gap_;
+    double pair_min_ar_, pair_max_ar_;
+    double pair_min_area_, pair_approx_eps_, pair_max_reproj_;
 
     //装甲板实际大小，单位：米
     float w_big_;

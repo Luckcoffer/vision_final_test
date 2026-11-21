@@ -26,6 +26,11 @@ find_package(catkin REQUIRED COMPONENTS
 # find_package(Boost REQUIRED COMPONENTS system)
 find_package(OpenCV REQUIRED)
 
+## dynamic reconfigure（HSV / 灯条粗筛 / 灯条配对参数）
+generate_dynamic_reconfigure_options(
+  cfg/detector.cfg
+)
+
 
 ## Uncomment this if the package has a setup.py. This macro ensures
 ## modules and global scripts declared therein get installed
@@ -113,10 +118,7 @@ find_package(OpenCV REQUIRED)
 ## CATKIN_DEPENDS: catkin_packages dependent projects also need
 ## DEPENDS: system dependencies of this project that dependent projects also need
 catkin_package(
-#  INCLUDE_DIRS include
-#  LIBRARIES ft_detector
-#  CATKIN_DEPENDS cv_bridge dynamic_reconfigure ft_detection geometry_msgs image_transport roscpp sensor_msgs std_msgs tf2 tf2_geometry_msgs tf2_ros visualization_msgs
-#  DEPENDS system_lib
+  CATKIN_DEPENDS dynamic_reconfigure
 )
 
 ###########
