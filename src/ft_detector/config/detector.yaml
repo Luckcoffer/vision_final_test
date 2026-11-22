@@ -9,24 +9,22 @@ l_big: 0.127
 
 # ===== HSV 阈值（OpenCV 8 位范围：H 0~179，S/V 0~255）=====
 
+# 红色：S / V（两段共用同一套标准）
+red_s_lo: 100
+red_s_hi: 255
+red_v_lo: 200
+red_v_hi: 255
+
 # 红色第 1 段（H 绕环低端，0 附近）
 red1_h_lo: 0
-red1_s_lo: 100
-red1_v_lo: 200
 red1_h_hi: 34
-red1_s_hi: 255
-red1_v_hi: 255
 
 # 红色第 2 段（H 绕环高端，179 附近）
 red2_h_lo: 170
-red2_s_lo: 100
-red2_v_lo: 200
 red2_h_hi: 179
-red2_s_hi: 255
-red2_v_hi: 255
 
 # 蓝色（单段）
-blue_h_lo: 100
+blue_h_lo: 78
 blue_s_lo: 120
 blue_v_lo: 80
 blue_h_hi: 140

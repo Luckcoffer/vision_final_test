@@ -70,7 +70,9 @@ public:
             ROS_ERROR("subscribe failed: %s", e.what());
             throw;  //抛出
         }
+
         image_debug_ = it_.advertise(debug_topic_,queue_size_);
+        mask_pub_ = it_.advertise("ft/debug/mask", 2);
     }
 private:
     struct armor{
@@ -179,9 +181,12 @@ private:
         int kept = 0;
         std::vector<LightBar> bars_;
         for(size_t i = 0; i < contours_.size(); ++i){
+            ROS_INFO(" ");
+            ROS_INFO("%ld",i);
             const auto& contour = contours_[i];
             //面积过滤
             const double area = cv::contourArea(contour);
+            ROS_INFO("area: %lf", area);
             if(area < bar_min_area_) continue;
 
             //长宽高过滤，有比值，筛出细长的
@@ -193,6 +198,8 @@ private:
             const cv::RotatedRect rr = cv::minAreaRect(contour);
             const float long_side  = std::max(rr.size.width,  rr.size.height);
             const float short_side = std::min(rr.size.height, rr.size.width);
+            ROS_INFO("short_side: %f", short_side);
+            ROS_INFO("long_side: %f", long_side);
             if (short_side < 1.0f) continue;      // 防除零，不可配置
 
             // 长边下限（0 = 关闭）
@@ -200,11 +207,13 @@ private:
 
             // 长宽比上下限（0 = 关闭）
             const double ratio = static_cast<double>(long_side) / short_side;
+            ROS_INFO("ratio: %f", ratio);
             if (bar_min_ratio_ > 0.0 && ratio < bar_min_ratio_) continue;
             if (bar_max_ratio_ > 0.0 && ratio > bar_max_ratio_) continue;
 
             // 填充率：排除 L 形、散点、锯齿（0 = 关闭）
             const double fill = area / static_cast<double>(long_side * short_side);
+            ROS_INFO("fill: %f", fill);
             if (bar_min_fill_ > 0.0 && fill < bar_min_fill_) continue;
 
              //RotatedRect::angle 的语义在 OpenCV 版本间变过
@@ -220,7 +229,11 @@ private:
             // const float  dy   = p[(idx + 1) % 4].y - p[idx].y;
             // const double tilt = std::atan2(std::fabs(dx), std::fabs(dy)) * 180.0 / CV_PI;
             const float tilt = FtDetecor::barAngleDeg(rr);
-            if (bar_max_tilt_ > 0.0 && tilt > bar_max_tilt_) continue;   // 0 = 关闭
+            ROS_INFO("tilt: %f", tilt);
+            float a = std::fabs(tilt);
+            ROS_INFO("%f", a);
+            ROS_INFO("%f", bar_max_tilt_);
+            if (bar_max_tilt_ > 0.0 && (a > bar_max_tilt_)) continue;   // 0 = 关闭
 
             cv::Point2f p[4];       //向量
             rr.points(p);
@@ -228,6 +241,7 @@ private:
 
             ++kept;
             //通过,存灯条
+            ROS_INFO("1");
             bars_.push_back({rr, rr.center, long_side, short_side, barAngleDeg(rr)});
             
             //画图
@@ -237,8 +251,14 @@ private:
                 cv::line(debug_, p[k], p[(k+1)%4], cv::Scalar(0,255,0),2);
             }
             //cv::drawContours(debug_, contours_, static_cast<int>(i), cv::Scalar(255, 0, 0), 1);     //蓝色
+            char txt[64];
+            std::snprintf(txt, sizeof(txt), "id=%ld", i);
+
+            cv::putText(debug_, txt,
+                        cv::Point(static_cast<int>(p[0].x) - 40, static_cast<int>(p[0].y) - 40),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.9, cv::Scalar(0, 255, 255), 2);
         }
-        cv::drawContours(debug_, contours_, -1, cv::Scalar(255, 0, 0), 1);     //蓝色
+        //cv::drawContours(debug_, contours_, -1, cv::Scalar(255, 0, 0), 1);     //蓝色
         
             //====灯条配对====
         int id = 0;
@@ -246,6 +266,10 @@ private:
         std::vector<armor> armors_small;
         for(size_t i = 0; i < bars_.size(); ++i){
             for(size_t j = i + 1; j < bars_.size(); ++j){
+
+                ROS_INFO(" ");
+                ROS_INFO("%ld %ld",i, j);
+
                 const auto& a = bars_[i];
                 const auto& b = bars_[j];
             
@@ -254,19 +278,23 @@ private:
 
                 //高度差(长边)
                 float h_diff = std::abs(a.length - b.length) / avg_len;
+                ROS_INFO("h_diff: %f", h_diff);
                 if (pair_max_h_diff_ > 0.0 && h_diff > pair_max_h_diff_) continue;
 
                 //角度差
                 float a_diff = std::abs(a.angle - b.angle);
+                ROS_INFO("a_diff: %f", a_diff);
                 if (pair_max_a_diff_ > 0.0 && a_diff > pair_max_a_diff_) continue;
 
                 //中心高度差
                 float dy = std::abs(a.center.y - b.center.y) / avg_len;
+                ROS_INFO("dy: %f", dy);
                 if (pair_max_dy_ > 0.0 && dy > pair_max_dy_) continue;
 
                 //间距
                 float gap = cv::norm(a.center - b.center);
                 float gap_ratio = gap / avg_len;
+                ROS_INFO("gap_ratio : %f", gap_ratio);
                 if (pair_min_gap_ > 0.0 && gap_ratio < pair_min_gap_) continue;
                 if (pair_max_gap_ > 0.0 && gap_ratio > pair_max_gap_) continue;
 
@@ -333,7 +361,7 @@ private:
 
                 cv::putText(debug_, txt,
                             cv::Point(static_cast<int>(ctr.x) - 40, static_cast<int>(ctr.y) - 40),
-                            cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 255, 255), 1);
+                            cv::FONT_HERSHEY_SIMPLEX, 0.9, cv::Scalar(0, 255, 255), 2);
 
 
                 //====位姿解算与TF====
@@ -468,8 +496,9 @@ private:
         //     out_img_ = debug_;
         // }
         cv_bridge::CvImage out(msg->header,sensor_msgs::image_encodings::BGR8,debug_);
-        //cv_bridge::CvImage out(msg->header,sensor_msgs::image_encodings::MONO8,mask_);
+        cv_bridge::CvImage mask_out(msg->header,sensor_msgs::image_encodings::MONO8,mask_);
         image_debug_.publish(out.toImageMsg());
+        mask_pub_.publish(mask_out.toImageMsg());
 
         // test
         // cv::imshow("1",bgr);
@@ -487,7 +516,19 @@ private:
         }
     }
 
-    // 读一段 HSV 阈值：prefix 形如 "red1"，对应 red1_h_lo / red1_s_lo / ... 共 6 个 key
+    // 下界 > 上界会让掩膜恒为空 → 自动交换并告警
+    static void fixRange(HsvRange& r, const std::string& tag)
+    {
+        for (int i = 0; i < 3; ++i) {
+            if (r.first[i] > r.second[i]) {
+                ROS_WARN("HSV 参数 %s 第 %d 通道：下界 %.0f > 上界 %.0f，已自动交换",
+                         tag.c_str(), i, r.first[i], r.second[i]);
+                std::swap(r.first[i], r.second[i]);
+            }
+        }
+    }
+
+    // 读一段完整的 HSV 阈值：prefix 形如 "blue"，对应 blue_h_lo / blue_s_lo / ... 共 6 个 key
     void loadRange(const std::string& prefix,
                    const cv::Scalar& def_lo,
                    const cv::Scalar& def_hi,
@@ -500,14 +541,7 @@ private:
         out.first  = cv::Scalar(g("_h_lo", def_lo[0]), g("_s_lo", def_lo[1]), g("_v_lo", def_lo[2]));
         out.second = cv::Scalar(g("_h_hi", def_hi[0]), g("_s_hi", def_hi[1]), g("_v_hi", def_hi[2]));
 
-        // 下界 > 上界会让掩膜恒为空，交换并告警
-        for (int i = 0; i < 3; ++i) {
-            if (out.first[i] > out.second[i]) {
-                ROS_WARN("HSV 参数 %s 第 %d 通道：下界 %.0f > 上界 %.0f，已自动交换",
-                         prefix.c_str(), i, out.first[i], out.second[i]);
-                std::swap(out.first[i], out.second[i]);
-            }
-        }
+        fixRange(out, prefix);
 
         // 范围校验（H 只有 0~179，S/V 只有 0~255）
         if (out.first[0] < 0.0 || out.second[0] > 179.0) {
@@ -519,21 +553,39 @@ private:
     }
 
     // 读取全部 HSV 阈值；参数未提供时使用内置默认值（与原硬编码一致）
+    // 红色：H 必须分两段（HSV 色环绕环），S/V 两段共用同一套阈值
     // verbose=false 时静默（启动阶段由 dynconf 回调统一打印）
     void loadColorConfig(bool verbose = true)
     {
         red_ranges_.clear();
         blue_ranges_.clear();
 
-        red_ranges_.resize(2);
-        loadRange("red1", cv::Scalar(  0, 100, 200), cv::Scalar( 34, 255, 255), red_ranges_[0]);
-        loadRange("red2", cv::Scalar(170, 100, 200), cv::Scalar(179, 255, 255), red_ranges_[1]);
+        // ---------- 红色：S / V 两段共用 ----------
+        const double red_s_lo = pnh_.param<double>("red_s_lo", 100.0);
+        const double red_s_hi = pnh_.param<double>("red_s_hi", 255.0);
+        const double red_v_lo = pnh_.param<double>("red_v_lo", 200.0);
+        const double red_v_hi = pnh_.param<double>("red_v_hi", 255.0);
 
+        red_ranges_.resize(2);
+
+        // 第 1 段：H 绕环低端（0 附近）
+        red_ranges_[0].first  = cv::Scalar(pnh_.param<double>("red1_h_lo",   0.0), red_s_lo, red_v_lo);
+        red_ranges_[0].second = cv::Scalar(pnh_.param<double>("red1_h_hi",  34.0), red_s_hi, red_v_hi);
+        fixRange(red_ranges_[0], "red1");
+
+        // 第 2 段：H 绕环高端（179 附近）
+        red_ranges_[1].first  = cv::Scalar(pnh_.param<double>("red2_h_lo", 170.0), red_s_lo, red_v_lo);
+        red_ranges_[1].second = cv::Scalar(pnh_.param<double>("red2_h_hi", 179.0), red_s_hi, red_v_hi);
+        fixRange(red_ranges_[1], "red2");
+
+        // ---------- 蓝色：单段，完整 6 个 key ----------
         blue_ranges_.resize(1);
-        loadRange("blue", cv::Scalar(100, 120,  80), cv::Scalar(140, 255, 255), blue_ranges_[0]);
+        loadRange("blue", cv::Scalar(100, 120, 80), cv::Scalar(140, 255, 255), blue_ranges_[0]);
 
         if (!verbose) return;
 
+        ROS_INFO("HSV red S/V (共用): S %.0f~%.0f  V %.0f~%.0f",
+                 red_s_lo, red_s_hi, red_v_lo, red_v_hi);
         for (size_t i = 0; i < red_ranges_.size(); ++i) {
             const auto& r = red_ranges_[i];
             ROS_INFO("HSV red%zu : (%.0f,%.0f,%.0f) ~ (%.0f,%.0f,%.0f)",
@@ -571,12 +623,13 @@ private:
     void onDynParams(const ft_detector::detectorConfig& cfg, uint32_t /*level*/)
     {
         // ---------- HSV ----------
+        // 红色：H 两段各自独立，S/V 两段共用同一套
         red_ranges_.resize(2);
-        red_ranges_[0].first  = cv::Scalar(cfg.red1_h_lo, cfg.red1_s_lo, cfg.red1_v_lo);
-        red_ranges_[0].second = cv::Scalar(cfg.red1_h_hi, cfg.red1_s_hi, cfg.red1_v_hi);
+        red_ranges_[0].first  = cv::Scalar(cfg.red1_h_lo, cfg.red_s_lo, cfg.red_v_lo);
+        red_ranges_[0].second = cv::Scalar(cfg.red1_h_hi, cfg.red_s_hi, cfg.red_v_hi);
 
-        red_ranges_[1].first  = cv::Scalar(cfg.red2_h_lo, cfg.red2_s_lo, cfg.red2_v_lo);
-        red_ranges_[1].second = cv::Scalar(cfg.red2_h_hi, cfg.red2_s_hi, cfg.red2_v_hi);
+        red_ranges_[1].first  = cv::Scalar(cfg.red2_h_lo, cfg.red_s_lo, cfg.red_v_lo);
+        red_ranges_[1].second = cv::Scalar(cfg.red2_h_hi, cfg.red_s_hi, cfg.red_v_hi);
 
         blue_ranges_.resize(1);
         blue_ranges_[0].first  = cv::Scalar(cfg.blue_h_lo, cfg.blue_s_lo, cfg.blue_v_lo);
@@ -625,7 +678,7 @@ private:
                  pair_min_area_, pair_approx_eps_, pair_max_reproj_);
     }
 
-    //返回的是竖直的夹角，0~90
+    //返回的是竖直夹角
     float barAngleDeg(const cv::RotatedRect& rr) {
         cv::Point2f p[4];
         rr.points(p);
@@ -641,8 +694,10 @@ private:
         }
         while (best >= 90.f)  best -= 180.f;
         while (best < -90.f)  best += 180.f;
-        //return best;
-        return 90.f - std::fabs(best);
+        if(best >= 0.f) return 90.f - best;
+        if(best < 0.f)  return -90.f - best;
+        return best;
+        // return 90.f - std::fabs(best);
     }
 
     //返会排序好的点，左上 → 右上 → 右下 → 左下
@@ -769,6 +824,7 @@ private:
     image_transport::ImageTransport it_;
     image_transport::Subscriber image_sub_;
     image_transport::Publisher image_debug_;
+    image_transport::Publisher mask_pub_;
     ros::Subscriber camera_info_sub;
 
     std::string image_topic_, camera_info_topic_, transport_, debug_topic_;
