@@ -786,6 +786,7 @@ private:
                 d.id             = next_id++;          // ★ 唯一编号
                 d.is_red         = a.is_red;
                 d.is_large_armor = is_large;
+                d.mean_err       = a.mean_err;
 
                 d.pose.position.x = a.tvec.at<double>(0);
                 d.pose.position.y = a.tvec.at<double>(1);
@@ -800,6 +801,11 @@ private:
                 m.getRotation(q);
                 q.normalize();
                 d.pose.orientation = tf2::toMsg(q);    // ★ 每块板子自己的姿态
+
+                static tf2::Quaternion q_prev;
+                if (q_prev.length2() > 0.5 && q.dot(q_prev) < 0.0)
+                    q = tf2::Quaternion(-q.x(), -q.y(), -q.z(), -q.w());
+                q_prev = q;
 
                 for (int k = 0; k < 4; ++k) {
                     d.corners[k].x = a.points[k].x;
