@@ -800,12 +800,12 @@ private:
                 tf2::Quaternion q;
                 m.getRotation(q);
                 q.normalize();
-                d.pose.orientation = tf2::toMsg(q);    // ★ 每块板子自己的姿态
 
                 static tf2::Quaternion q_prev;
                 if (q_prev.length2() > 0.5 && q.dot(q_prev) < 0.0)
                     q = tf2::Quaternion(-q.x(), -q.y(), -q.z(), -q.w());
                 q_prev = q;
+                d.pose.orientation = tf2::toMsg(q);    // ★ 每块板子自己的姿态
 
                 for (int k = 0; k < 4; ++k) {
                     d.corners[k].x = a.points[k].x;
