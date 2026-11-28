@@ -4,8 +4,8 @@ transport: compressed
 queue_size: 2
 debug_topic: /ft/debug/image
 
-w_big: 0.235
-l_big: 0.127
+w_big: 0.230
+l_big: 0.060
 
 # ===== HSV 阈值（OpenCV 8 位范围：H 0~179，S/V 0~255）=====
 

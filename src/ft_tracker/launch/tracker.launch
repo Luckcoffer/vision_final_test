@@ -1,0 +1,6 @@
+<launch>
+  <!-- 加载跟踪参数（顶层加载 → 落在全局命名空间 /T /R /Q /assoc_gate_m） -->
+  <rosparam command="load" file="$(find ft_tracker)/config/tracker.yaml" />
+
+  <node pkg="ft_tracker" type="ft_tracker_node" name="ft_tracker" output="screen" />
+</launch>

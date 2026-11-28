@@ -1,7 +1,7 @@
 !!python/object/new:dynamic_reconfigure.encoding.Config
 dictitems:
   approx_eps_ratio: 0.03
-  bar_min_area: 50.0
+  bar_min_area: 12.0
   blue_h_hi: 140.0
   blue_h_lo: 78.0
   blue_s_hi: 255.0
@@ -11,7 +11,7 @@ dictitems:
   groups: !!python/object/new:dynamic_reconfigure.encoding.Config
     dictitems:
       approx_eps_ratio: 0.03
-      bar_min_area: 50.0
+      bar_min_area: 12.0
       blue_h_hi: 140.0
       blue_h_lo: 78.0
       blue_s_hi: 255.0
@@ -22,9 +22,9 @@ dictitems:
         state: []
       id: 0
       max_angle_diff: 5.0
-      max_armor_ar: 5.0
+      max_armor_ar: 3.0
       max_dy: 1.0
-      max_gap_ratio: 8.0
+      max_gap_ratio: 3.0
       max_height_diff: 0.1
       max_reproj_err: 0.0
       min_armor_ar: 0.0
@@ -41,14 +41,14 @@ dictitems:
       red_s_hi: 255.0
       red_s_lo: 50.0
       red_v_hi: 255.0
-      red_v_lo: 200.0
+      red_v_lo: 220.0
       state: true
       type: ''
     state: []
   max_angle_diff: 5.0
-  max_armor_ar: 5.0
+  max_armor_ar: 3.0
   max_dy: 1.0
-  max_gap_ratio: 8.0
+  max_gap_ratio: 3.0
   max_height_diff: 0.1
   max_reproj_err: 0.0
   min_armor_ar: 0.0
@@ -61,5 +61,5 @@ dictitems:
   red_s_hi: 255.0
   red_s_lo: 50.0
   red_v_hi: 255.0
-  red_v_lo: 200.0
+  red_v_lo: 220.0
 state: []

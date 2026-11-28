@@ -1,8 +1,10 @@
 #include  <ros/ros.h>
 #include <ft_detection/Detection.h>
 #include <ft_detection/DetectionFrame.h>
+#include <ft_tracker/Track.h>
 #include <geometry_msgs/Point.h>
 #include <cmath>
+#include <algorithm>
 #include <opencv2/video/tracking.hpp>
 #include <visualization_msgs/Marker.h>
 
@@ -12,6 +14,7 @@ public:
     Fttracker() : nh_(){
         detection_sub_ = nh_.subscribe("/ft/detections", 10, &Fttracker::detectionMsgCallBack,this);
         marker_pub_ = nh_.advertise<visualization_msgs::Marker>("ft/debug/marker",10);
+        track_pub_ = nh_.advertise<ft_tracker::Track>("/ft/track", 10);
 
         T_ = nh_.param<double>("T",0.1);
         R_ = nh_.param<double>("R",0.02);
@@ -54,6 +57,7 @@ private:
     bool init_sign_;
     double assoc_gate_m_;
     ros::Publisher marker_pub_;
+    ros::Publisher track_pub_;
     int lost_count_ ;
     
 
@@ -66,15 +70,15 @@ private:
 
         //丢帧处理
         if(msg->detections.empty()){
-            ROS_INFO("1");
             ++lost_count_;
-            if(lost_count_ > 10){
+            if(lost_count_ > 20){
                 init_sign_ = false;
                 lost_count_ = 0;
             }
         }
         // ① 首帧：初始化
         if(init_sign_ == false ){
+            ROS_INFO("2");
             if(msg->detections.empty()) return;
             const auto best = std::min_element(msg->detections.begin(), msg->detections.end(),
                 [](const ft_detection::Detection& A, const ft_detection::Detection& B) { return A.mean_err < B.mean_err; });
@@ -92,6 +96,12 @@ private:
             last_stamp_ = msg->header.stamp;
             predicted_ = locked_;
             publishMarker(msg->header, locked_.pose.position);
+
+            const cv::Vec3d p0(locked_.pose.position.x,
+                               locked_.pose.position.y,
+                               locked_.pose.position.z);
+            publishTrack(msg->header, p0, cv::Vec3d(0.0, 0.0, 0.0), true);
+
             return; //首帧只初始化，不做预测
         }
 
@@ -153,6 +163,7 @@ private:
 
         //====Rsiz====
         publishMarker(msg->header, predicted_.pose.position);
+        publishTrack(msg->header, p, v, matched);
         ROS_INFO("1");
     }
 
@@ -179,6 +190,27 @@ private:
             Q.at<double>(i + 3, i + 3) = q * dt*dt;
         }
         kf_.processNoiseCov = Q;
+    }
+
+    void publishTrack(const std_msgs::Header& header,
+                      const cv::Vec3d& position,
+                      const cv::Vec3d& velocity,
+                      bool matched)
+    {
+        ft_tracker::Track track;
+        track.header   = header;
+        track.id       = 0;              // 单目标，编号固定 0
+        track.tracking = matched;
+
+        track.position.x = position[0];
+        track.position.y = position[1];
+        track.position.z = position[2];
+
+        track.velocity.x = velocity[0];
+        track.velocity.y = velocity[1];
+        track.velocity.z = velocity[2];
+
+        track_pub_.publish(track);
     }
 
     void publishMarker(std_msgs::Header header, geometry_msgs::Point position){

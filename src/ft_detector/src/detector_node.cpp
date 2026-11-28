@@ -8,6 +8,7 @@
 #include <algorithm>   
 #include <cmath>     
 #include <array>  
+#include <limits>
 #include <tf2/LinearMath/Matrix3x3.h>
 #include <tf2/LinearMath/Quaternion.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
@@ -262,8 +263,9 @@ private:
         
             //====灯条配对====
         int id = 0;
-        std::vector<armor> armors_big;   // 每块装甲板的 4 角点（TL,TR,BR,BL）,定义1
-        std::vector<armor> armors_small;
+        std::vector<armor> armors_;
+        // std::vector<armor> armors_big;   // 每块装甲板的 4 角点（TL,TR,BR,BL）,定义1
+        // std::vector<armor> armors_small;
         for(size_t i = 0; i < bars_.size(); ++i){
             for(size_t j = i + 1; j < bars_.size(); ++j){
 
@@ -365,71 +367,97 @@ private:
 
 
                 //====位姿解算与TF====
-                cv::Mat rvec, tvec;
-                //这里应该要小的装甲板识别
-                bool ok = cv::solvePnP(object_points_big_, ordered, K_, D_, rvec, tvec, false, cv::SOLVEPNP_IPPE);
-                if(!ok){
-                    ROS_WARN("solvePnP failed");
+                std::vector<cv::Mat> rvecs;
+                std::vector<cv::Mat> tvecs;
+                const int solution_count = cv::solvePnPGeneric(
+                    object_points_big_, ordered, K_, D_, rvecs, tvecs,
+                    false, cv::SOLVEPNP_IPPE);
+
+                if (solution_count <= 0) {
+                    ROS_WARN("solvePnPGeneric failed");
                     continue;
                 }
 
-                //旋转矩阵
-                cv::Mat R;  
-                cv::Rodrigues(rvec, R);
+                std::vector<double> errors(rvecs.size(), 0.0);
+                double min_error = std::numeric_limits<double>::infinity();
 
-                // //四元数
-                // tf2::Matrix3x3 m(
-                //     R.at<double>(0,0), R.at<double>(0,1), R.at<double>(0,2),   // 第 0 行
-                //     R.at<double>(1,0), R.at<double>(1,1), R.at<double>(1,2),   // 第 1 行
-                //     R.at<double>(2,0), R.at<double>(2,1), R.at<double>(2,2)    // 第 2 行
-                // );
+                for (size_t k = 0; k < rvecs.size(); ++k) {
+                    if (tvecs[k].at<double>(2) <= 0.0) {
+                        errors[k] = std::numeric_limits<double>::infinity();
+                        continue;
+                    }
 
-                // tf2::Quaternion q;
-                // m.getRotation(q);
-                // q.normalize();
+                    std::vector<cv::Point2f> projected;
+                    cv::projectPoints(object_points_big_, rvecs[k], tvecs[k], K_, D_, projected);
 
-                // geometry_msgs::TransformStamped ts;
-                // ts.header.stamp = msg->header.stamp;
-                // ts.header.frame_id = msg->header.frame_id;
-                // ts.child_frame_id = "arrmor_";
-                // ++id;
+                    double sum_error = 0.0;
+                    for (size_t i = 0; i < projected.size(); ++i) {
+                        sum_error += cv::norm(projected[i] - ordered[i]);
+                    }
 
-                // ts.transform.translation.x = tvec.at<double>(0);
-                // ts.transform.translation.y = tvec.at<double>(1);
-                // ts.transform.translation.z = tvec.at<double>(2);
-                // ts.transform.rotation      = tf2::toMsg(q);
+                    errors[k] = sum_error / projected.size();
+                    min_error = std::min(min_error, errors[k]);
+                }
 
-                // tf_broadcaster_.sendTransform(ts);
+                int selected = -1;
+                double best_continuity = std::numeric_limits<double>::infinity();
 
-                // double x = tvec.at<double>(0);
-                // double y = tvec.at<double>(1);
-                // double z = tvec.at<double>(2);
-                // double distance = cv::norm(tvec);
+                for (size_t k = 0; k < rvecs.size(); ++k) {
+                    if (!std::isfinite(errors[k]) || errors[k] > min_error + 0.5) {
+                        continue;
+                    }
 
-                //=====验证====
-                //选取
-                std::vector<cv::Point2f> reproj;
-                cv::projectPoints(object_points_big_, rvec, tvec, K_, D_, reproj);
-                double sum = 0, max_err = 0;
-                for (size_t i = 0; i < reproj.size(); ++i) {
-                    double e = cv::norm(reproj[i] - ordered[i]);
-                    sum += e;
-                    max_err = std::max(max_err, e);
-                    // cv::line(debug_, reproj[i], reproj[(i + 1) % 4],
-                    //             cv::Scalar(255, 0, 255), 2);    
-                }        
-                double mean_err = sum / reproj.size();
-                ROS_INFO_THROTTLE(1.0, "reproj: mean=%.2f px, max=%.2f px", mean_err, max_err);
+                    if (!have_last_tf_pose_) {
+                        selected = static_cast<int>(k);
+                        break;
+                    }
+
+                    cv::Mat previous_rotation;
+                    cv::Mat candidate_rotation;
+                    cv::Rodrigues(last_tf_rvec_, previous_rotation);
+                    cv::Rodrigues(rvecs[k], candidate_rotation);
+
+                    cv::Mat relative_rotation =
+                        previous_rotation.t() * candidate_rotation;
+                    cv::Mat relative_rvec;
+                    cv::Rodrigues(relative_rotation, relative_rvec);
+
+                    const double angle_delta = cv::norm(relative_rvec);
+                    const double dx = tvecs[k].at<double>(0) - last_tf_tvec_.at<double>(0);
+                    const double dy = tvecs[k].at<double>(1) - last_tf_tvec_.at<double>(1);
+                    const double dz = tvecs[k].at<double>(2) - last_tf_tvec_.at<double>(2);
+                    const double position_delta = std::sqrt(dx*dx + dy*dy + dz*dz);
+
+                    const double score =
+                        position_delta * position_delta / (0.10 * 0.10) +
+                        angle_delta * angle_delta / (0.15 * 0.15);
+
+                    if (score < best_continuity) {
+                        best_continuity = score;
+                        selected = static_cast<int>(k);
+                    }
+                }
+
+                if (selected < 0) {
+                    continue;
+                }
+
+                cv::Mat rvec = rvecs[selected];
+                cv::Mat tvec = tvecs[selected];
+                const double mean_err = errors[selected];
+                ROS_INFO_THROTTLE(1.0, "reproj: mean=%.2f px", mean_err);
 
                 // 位姿不可信就丢弃（0 = 关闭）
                 if (pair_max_reproj_ > 0.0 && mean_err > pair_max_reproj_) continue;
 
-                if(size == 0){
-                    armors_small.push_back({size, is_red, {ordered[0], ordered[1], ordered[2], ordered[3]}, rvec, tvec, mean_err});
-                }
-                else{
-                    armors_big.push_back({size, is_red, {ordered[0], ordered[1], ordered[2], ordered[3]}, rvec, tvec, mean_err});
-                }
+                armors_.push_back({size, is_red, {ordered[0], ordered[1], ordered[2], ordered[3]}, rvec, tvec, mean_err});
+
+                // if(size == 0){
+                //     armors_small.push_back({size, is_red, {ordered[0], ordered[1], ordered[2], ordered[3]}, rvec, tvec, mean_err});
+                // }
+                // else{
+                //     armors_big.push_back({size, is_red, {ordered[0], ordered[1], ordered[2], ordered[3]}, rvec, tvec, mean_err});
+                // }
             }
         }
 
@@ -439,9 +467,10 @@ private:
         // */
         // visualization_msgs::MarkerArray arr;
 
-        FtDetecor::publishTfMsg(armors_small, msg, 0);
-        FtDetecor::publishTfMsg(armors_big, msg, 1);
-        publishDetections(armors_small, armors_big, msg->header);
+        FtDetecor::publishDetections(armors_, msg->header);
+        FtDetecor::publishTfMsg(armors_, msg, 0);
+        // FtDetecor::publishTfMsg(armors_big, msg, 1);
+        // publishDetections(armors_small, armors_big, msg->header);
         // if(armors.size() > 0){
         //     int id_small=0, id_big=0;
         //     for (size_t i = 0; i < armors.size(); ++i){
@@ -758,6 +787,9 @@ private:
         ts.transform.rotation      = tf2::toMsg(q);
 
         tf_broadcaster_.sendTransform(ts);
+        last_tf_rvec_ = best->rvec.clone();
+        last_tf_tvec_ = best->tvec.clone();
+        have_last_tf_pose_ = true;
         
 
         //画坐标轴
@@ -772,54 +804,54 @@ private:
         cv::line(debug_, proj[0], proj[3], cv::Scalar(255, 0, 0), 2);   // Z 蓝
     }
 
-    void publishDetections(const std::vector<armor>& small,
-                       const std::vector<armor>& big,
-                       const std_msgs::Header& header)
-    {
+    void publishDetections(const std::vector<armor>& armors, const std_msgs::Header& header){
         ft_detection::DetectionFrame frame;
         frame.header = header;
 
+        int number = armors.size();
+        ROS_WARN("%d",number);
         uint32_t next_id = 0;
-        auto addAll = [&](const std::vector<armor>& list, bool is_large) {
-            for (const auto& a : list) {
-                ft_detection::Detection d;
-                d.id             = next_id++;          // ★ 唯一编号
-                d.is_red         = a.is_red;
-                d.is_large_armor = is_large;
-                d.mean_err       = a.mean_err;
-
-                d.pose.position.x = a.tvec.at<double>(0);
-                d.pose.position.y = a.tvec.at<double>(1);
-                d.pose.position.z = a.tvec.at<double>(2);
-
-                cv::Mat R;
-                cv::Rodrigues(a.rvec, R);
-                tf2::Matrix3x3 m(R.at<double>(0,0), R.at<double>(0,1), R.at<double>(0,2),
-                                 R.at<double>(1,0), R.at<double>(1,1), R.at<double>(1,2),
-                                 R.at<double>(2,0), R.at<double>(2,1), R.at<double>(2,2));
-                tf2::Quaternion q;
-                m.getRotation(q);
-                q.normalize();
-
-                static tf2::Quaternion q_prev;
-                if (q_prev.length2() > 0.5 && q.dot(q_prev) < 0.0)
-                    q = tf2::Quaternion(-q.x(), -q.y(), -q.z(), -q.w());
-                q_prev = q;
-                d.pose.orientation = tf2::toMsg(q);    // ★ 每块板子自己的姿态
-
-                for (int k = 0; k < 4; ++k) {
-                    d.corners[k].x = a.points[k].x;
-                    d.corners[k].y = a.points[k].y;
-                    d.corners[k].z = 0.0f;
-                }
-                d.confidence = static_cast<float>(1.0 / (1.0 + a.mean_err));
-
-                frame.detections.push_back(d);
+        for (const auto& a : armors) {
+            ft_detection::Detection d;
+            d.id             = next_id++;          // ★ 唯一编号
+            d.is_red         = a.is_red;
+            if(a.size == 1){
+                d.is_large_armor = true;
             }
-        };
+            else{
+                d.is_large_armor = false;
+            }
+            d.mean_err       = a.mean_err;
 
-        addAll(small, false);
-        addAll(big,   true);
+            d.pose.position.x = a.tvec.at<double>(0);
+            d.pose.position.y = a.tvec.at<double>(1);
+            d.pose.position.z = a.tvec.at<double>(2);
+
+            cv::Mat R;
+            cv::Rodrigues(a.rvec, R);
+            tf2::Matrix3x3 m(R.at<double>(0,0), R.at<double>(0,1), R.at<double>(0,2),
+                             R.at<double>(1,0), R.at<double>(1,1), R.at<double>(1,2),
+                             R.at<double>(2,0), R.at<double>(2,1), R.at<double>(2,2));
+            tf2::Quaternion q;
+            m.getRotation(q);
+            q.normalize();
+
+            static tf2::Quaternion q_prev;
+            if (q_prev.length2() > 0.5 && q.dot(q_prev) < 0.0)
+                q = tf2::Quaternion(-q.x(), -q.y(), -q.z(), -q.w());
+            q_prev = q;
+            d.pose.orientation = tf2::toMsg(q);    // ★ 每块板子自己的姿态
+
+            for (int k = 0; k < 4; ++k) {
+                d.corners[k].x = a.points[k].x;
+                d.corners[k].y = a.points[k].y;
+                d.corners[k].z = 0.0f;
+            }
+            d.confidence = static_cast<float>(1.0 / (1.0 + a.mean_err));
+
+            frame.detections.push_back(d);
+        }
+
 
         det_pub_.publish(frame);      // ★ 每帧只发一次（空也要发，让下游知道目标消失）
     }
@@ -876,6 +908,8 @@ private:
     //物理点
     std::vector<cv::Point3f> object_points_big_;
     tf2_ros::TransformBroadcaster tf_broadcaster_;
+    cv::Mat last_tf_rvec_, last_tf_tvec_;
+    bool have_last_tf_pose_ = false;
 
     ros::Publisher marker_pub_;
     ros::Publisher det_pub_;
