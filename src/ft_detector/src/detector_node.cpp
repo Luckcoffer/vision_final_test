@@ -18,6 +18,10 @@
 #include <ft_detection/DetectionFrame.h>
 #include <dynamic_reconfigure/server.h>
 #include <ft_detector/detectorConfig.h>
+#include <ft_detector/nn_detector.h>
+#include <ros/package.h>
+#include <deque>
+#include <vector>
 
 class FtDetecor{
 public:
@@ -27,6 +31,29 @@ public:
         transport_ = pnh_.param<std::string>("transport", "compressed");
         queue_size_ = pnh_.param<int>("queue_size", 2);
         debug_topic_ = pnh_.param<std::string>("debug_topic", "/ft/debug/image");
+
+        nn_mode_ = pnh_.param<bool>("nn_mode",true);
+        if(nn_mode_){
+            const float color_thr        = pnh_.param<float>("color_thr",        0.3f);
+            const float num_thr          = pnh_.param<float>("num_thr",          0.3f);
+            const float score_thr        = pnh_.param<float>("score_thr",        0.06f);
+            const float nms_iou          = pnh_.param<float>("nms_iou",          0.6f);
+            const float large_aspect_thr = pnh_.param<float>("large_aspect_thr", 1.4f);
+            const int   ov_threads       = pnh_.param<int>  ("ov_threads",       4);
+
+            const std::string def_path =
+                    ros::package::getPath("ft_detector") + "/model/armor.onnx";
+            const std::string mp = pnh_.param<std::string>("model_path", def_path);
+
+            if(!nn_.load(mp, color_thr, num_thr, score_thr, nms_iou, large_aspect_thr, ov_threads)){
+                ROS_ERROR("model load false");
+                nn_mode_ = false;
+            }else{
+                ROS_INFO("NN 模型已加载: %s", mp.c_str());
+                ROS_INFO("NN 阈值: color>=%.2f num>=%.2f score>=%.2f nms_iou<=%.2f large_ar>%.2f",
+                         color_thr, num_thr, score_thr, nms_iou, large_aspect_thr);
+            }
+        }
 
         // ① 启动时先读一次 yaml（静默，日志由下面的 dynconf 回调统一打印）
         loadColorConfig(false);
@@ -48,6 +75,23 @@ public:
             { w_big_/2, -h_big_/2,  0.f},    //BR
             {-w_big_/2, -h_big_/2,  0.f}     //BL
         };
+
+        // 小装甲板：140mm × 127mm
+        w_small_ = pnh_.param<float>("w_small", 0.140f);
+        h_small_ = pnh_.param<float>("l_small", 0.127f);
+
+        object_points_small_ = {
+            {-w_small_/2,  h_small_/2, 0.f},     //TL
+            { w_small_/2,  h_small_/2, 0.f},     //TR
+            { w_small_/2, -h_small_/2,  0.f},    //BR
+            {-w_small_/2, -h_small_/2,  0.f}     //BL
+        };
+
+        // TF 锁定门限：与上一帧目标的最大距离，超过则重新选目标
+        tf_assoc_gate_m_ = pnh_.param<double>("tf_assoc_gate_m", 0.8);
+
+        ROS_INFO("armor size: big %.3f×%.3f m, small %.3f×%.3f m, tf gate %.2f m",
+                 w_big_, h_big_, w_small_, h_small_, tf_assoc_gate_m_);
 
         marker_pub_ = nh_.advertise<visualization_msgs::MarkerArray>("/ft/armor_markers", 10);
         det_pub_ = nh_.advertise<ft_detection::DetectionFrame>("/ft/detections", 10);
@@ -77,7 +121,7 @@ public:
     }
 private:
     struct armor{
-        int size;       //0:小，1:大
+        bool is_large;       //0:小，1:大
         bool is_red;
         std::array<cv::Point2f, 4> points;
         cv::Mat rvec;
@@ -122,11 +166,11 @@ private:
      }
 
     void imageRawCallBack(const sensor_msgs::ImageConstPtr &msg){
+        const ros::WallTime t_begin = ros::WallTime::now();
+
         if(!camera_info_){
             ROS_WARN("null");
             return;
-            //应该要用yaml里面的
-            /*code*/
         }
 
         // //test
@@ -153,7 +197,28 @@ private:
         const cv::Mat& bgr = cv_ptr->image;
 
         debug_ = bgr.clone();
+
+        std::vector<armor> armors_;      // 两条分支共用，最终都填到这里
+
         //=====装甲板识别=====
+        if(nn_mode_){
+
+            // TODO: 神经网络推理，向 armors_ 里填充结果
+            cv::Mat tvec, rvec;
+            double mean_err;
+            for(const auto& a : nn_.detect(bgr)){
+                if(pnp(a.corners, a.is_large, last_tf_rvec_, last_tf_tvec_, have_last_tf_pose_, &rvec, &tvec,&mean_err)){
+                     for (int k = 0; k < 4; ++k) {
+                        cv::line(debug_, a.corners[k], a.corners[(k + 1) % 4],
+                        cv::Scalar(0, 0, 255), 2);            // 红框
+                    }
+                    armors_.push_back({a.is_large, static_cast<bool>(a.color), a.corners, rvec, tvec, mean_err});
+                }
+            }
+
+        }
+        else{
+        //传统识别
         //HSV
         cv::cvtColor(debug_,image_hsv_,cv::COLOR_BGR2HSV);
 
@@ -261,9 +326,8 @@ private:
         }
         //cv::drawContours(debug_, contours_, -1, cv::Scalar(255, 0, 0), 1);     //蓝色
         
-            //====灯条配对====
+        //====灯条配对====
         int id = 0;
-        std::vector<armor> armors_;
         // std::vector<armor> armors_big;   // 每块装甲板的 4 角点（TL,TR,BR,BL）,定义1
         // std::vector<armor> armors_small;
         for(size_t i = 0; i < bars_.size(); ++i){
@@ -339,10 +403,11 @@ private:
                 if (pair_min_ar_ > 0.0 && ar < pair_min_ar_) continue;
                 if (pair_max_ar_ > 0.0 && ar > pair_max_ar_) continue;
                 //初步观察ar0.3可以作为大小装甲板的阈值，但这个并不可靠，不过考核静态已经够用了，不过我怀疑动态误差会加大，其实可以来个，距离误差表
-                int size = 0;
-                if(ar > 0.3){
-                    size = 1;
-                }
+                const bool is_large = (ar > 0.3);
+
+                // 按装甲板大小选物理点
+                const std::vector<cv::Point3f>& obj_pts =
+                        is_large ? object_points_big_ : object_points_small_;
 
                 ROS_INFO("ar: %f",ar);
 
@@ -359,7 +424,7 @@ private:
                 const cv::Point2f ctr = (ordered[0] + ordered[1] + ordered[2] + ordered[3]) * 0.25f;
                 cv::circle(debug_, ctr, 3, cv::Scalar(0, 255, 255), -1);   // 黄色中心点
                 char txt[64];
-                std::snprintf(txt, sizeof(txt), "ar=%.2f s=%d", ar, size);
+                std::snprintf(txt, sizeof(txt), "ar=%.2f", ar);
 
                 cv::putText(debug_, txt,
                             cv::Point(static_cast<int>(ctr.x) - 40, static_cast<int>(ctr.y) - 40),
@@ -370,7 +435,7 @@ private:
                 std::vector<cv::Mat> rvecs;
                 std::vector<cv::Mat> tvecs;
                 const int solution_count = cv::solvePnPGeneric(
-                    object_points_big_, ordered, K_, D_, rvecs, tvecs,
+                    obj_pts, ordered, K_, D_, rvecs, tvecs,
                     false, cv::SOLVEPNP_IPPE);
 
                 if (solution_count <= 0) {
@@ -388,7 +453,7 @@ private:
                     }
 
                     std::vector<cv::Point2f> projected;
-                    cv::projectPoints(object_points_big_, rvecs[k], tvecs[k], K_, D_, projected);
+                    cv::projectPoints(obj_pts, rvecs[k], tvecs[k], K_, D_, projected);
 
                     double sum_error = 0.0;
                     for (size_t i = 0; i < projected.size(); ++i) {
@@ -450,7 +515,7 @@ private:
                 // 位姿不可信就丢弃（0 = 关闭）
                 if (pair_max_reproj_ > 0.0 && mean_err > pair_max_reproj_) continue;
 
-                armors_.push_back({size, is_red, {ordered[0], ordered[1], ordered[2], ordered[3]}, rvec, tvec, mean_err});
+                armors_.push_back({is_large, is_red, {ordered[0], ordered[1], ordered[2], ordered[3]}, rvec, tvec, mean_err});
 
                 // if(size == 0){
                 //     armors_small.push_back({size, is_red, {ordered[0], ordered[1], ordered[2], ordered[3]}, rvec, tvec, mean_err});
@@ -461,61 +526,16 @@ private:
             }
         }
 
-        //====位姿解算与TF====
         // /*一开始直接发布到tf，但tf并不适合表达动态变化的，所以我决定用MarkerArray
         //  *但我依然会采用最最优目标，不过这是为了更好预测
         // */
         // visualization_msgs::MarkerArray arr;
 
+        }   // else：传统识别分支结束
+
         FtDetecor::publishDetections(armors_, msg->header);
         FtDetecor::publishTfMsg(armors_, msg, 0);
-        // FtDetecor::publishTfMsg(armors_big, msg, 1);
-        // publishDetections(armors_small, armors_big, msg->header);
-        // if(armors.size() > 0){
-        //     int id_small=0, id_big=0;
-        //     for (size_t i = 0; i < armors.size(); ++i){
-        //         cv::Mat rvec, tvec;
-        //         bool ok = cv::solvePnP(object_points_big_, armors[i].points, K_, D_, rvec, tvec, false, cv::SOLVEPNP_IPPE);
-        //         if(!ok){
-        //             ROS_WARN("solvePnP failed");
-        //             continue;
-        //         }
 
-        //         //旋转矩阵
-        //         cv::Mat R;  
-        //         cv::Rodrigues(rvec, R);
-
-        //         //四元数
-        //         tf2::Matrix3x3 m(
-        //             R.at<double>(0,0), R.at<double>(0,1), R.at<double>(0,2),   // 第 0 行
-        //             R.at<double>(1,0), R.at<double>(1,1), R.at<double>(1,2),   // 第 1 行
-        //             R.at<double>(2,0), R.at<double>(2,1), R.at<double>(2,2)    // 第 2 行
-        //         );
-
-        //         tf2::Quaternion q;
-        //         m.getRotation(q);
-        //         q.normalize();
-
-        //         geometry_msgs::TransformStamped ts;
-        //         ts.header.stamp = msg->header.stamp;
-        //         ts.header.frame_id = msg->header.frame_id;
-        //         if(armors[i].size == 0){
-        //             ts.child_frame_id = "arrmor_0_" + std::to_string(id_small);
-        //             ++id_small;
-        //         }
-        //         else{
-        //             ts.child_frame_id = "arrmor_1_" + std::to_string(id_big);
-        //             ++id_big;
-        //         }
-
-        //         ts.transform.translation.x = tvec.at<double>(0);
-        //         ts.transform.translation.y = tvec.at<double>(1);
-        //         ts.transform.translation.z = tvec.at<double>(2);
-        //         ts.transform.rotation      = tf2::toMsg(q);
-
-        //         tf_broadcaster_.sendTransform(ts);
-        //     }
-        // }
 
         //=====发布图像=====
         // if (zoom_ != 1.0) {
@@ -528,6 +548,10 @@ private:
         cv_bridge::CvImage mask_out(msg->header,sensor_msgs::image_encodings::MONO8,mask_);
         image_debug_.publish(out.toImageMsg());
         mask_pub_.publish(mask_out.toImageMsg());
+
+        // 处理耗时（墙钟） + pipeline 延迟（模拟时钟：图像 stamp → 现在）
+        recordStat((ros::WallTime::now() - t_begin).toSec() * 1000.0,
+                   (ros::Time::now() - msg->header.stamp).toSec() * 1000.0);
 
         // test
         // cv::imshow("1",bgr);
@@ -756,9 +780,35 @@ private:
 
     void publishTfMsg(const std::vector<FtDetecor::armor>& armors, const sensor_msgs::ImageConstPtr &msg, const int& id){
         if(armors.empty()) return;
-        // 选重投影误差最小的
-        const auto best = std::min_element(armors.begin(), armors.end(),
-            [](const FtDetecor::armor& A, const FtDetecor::armor& B) { return A.mean_err < B.mean_err; });
+
+        // ---- 锁定：优先选与上一帧目标距离最近的（跟踪器同款最近邻关联）----
+        const FtDetecor::armor* best = nullptr;
+        if (have_last_tf_pose_) {
+            double best_d2 = std::numeric_limits<double>::infinity();
+            for (const auto& a : armors) {
+                const double dx = a.tvec.at<double>(0) - last_tf_tvec_.at<double>(0);
+                const double dy = a.tvec.at<double>(1) - last_tf_tvec_.at<double>(1);
+                const double dz = a.tvec.at<double>(2) - last_tf_tvec_.at<double>(2);
+                const double d2 = dx*dx + dy*dy + dz*dz;
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    best = &a;
+                }
+            }
+            // 最近的那块也超出去了，说明目标已经丢失，本次不锁定
+            if (best && tf_assoc_gate_m_ > 0.0 &&
+                best_d2 > tf_assoc_gate_m_ * tf_assoc_gate_m_) {
+                best = nullptr;
+            }
+        }
+
+        // ---- 没有历史 / 超出门限：退回"重投影误差最小" ----
+        if (!best) {
+            best = &(*std::min_element(armors.begin(), armors.end(),
+                [](const FtDetecor::armor& A, const FtDetecor::armor& B) {
+                    return A.mean_err < B.mean_err;
+                }));
+        }
 
         cv::Mat R;
         cv::Rodrigues(best->rvec, R);
@@ -815,12 +865,7 @@ private:
             ft_detection::Detection d;
             d.id             = next_id++;          // ★ 唯一编号
             d.is_red         = a.is_red;
-            if(a.size == 1){
-                d.is_large_armor = true;
-            }
-            else{
-                d.is_large_armor = false;
-            }
+            d.is_large_armor = a.is_large;
             d.mean_err       = a.mean_err;
 
             d.pose.position.x = a.tvec.at<double>(0);
@@ -854,6 +899,113 @@ private:
 
 
         det_pub_.publish(frame);      // ★ 每帧只发一次（空也要发，让下游知道目标消失）
+    }
+
+    // IPPE 多解选择
+    // ordered   : 图像角点 TL,TR,BR,BL
+    // is_large  : true 用大装甲板物理尺寸，false 用小装甲板
+    // rvec_prev / tvec_prev / has_prev : 上一帧位姿，用于连续性判断（由调用方提供）
+    // mean_err  : 可选输出，最优解的平均重投影误差（像素）
+    bool pnp(const std::array<cv::Point2f,4>& ordered,
+             bool is_large,
+             const cv::Mat& rvec_prev,
+             const cv::Mat& tvec_prev,
+             bool has_prev,
+             cv::Mat* rvec,
+             cv::Mat* tvec,
+             double* mean_err = nullptr)
+    {
+        // 按装甲板大小选物理点，否则小板的 tvec.z 会系统性偏大
+        const std::vector<cv::Point3f>& obj_pts =
+                is_large ? object_points_big_ : object_points_small_;
+
+        std::vector<cv::Mat> rvecs;
+        std::vector<cv::Mat> tvecs;
+        const int solution_count = cv::solvePnPGeneric(
+                    obj_pts, ordered, K_, D_, rvecs, tvecs,
+                    false, cv::SOLVEPNP_IPPE);
+
+        if (solution_count <= 0) {
+                ROS_WARN_THROTTLE(1.0, "solvePnPGeneric failed");
+                return false;
+        }
+
+        std::vector<double> errors(rvecs.size(), std::numeric_limits<double>::infinity());
+        double min_error = std::numeric_limits<double>::infinity();
+
+        for (size_t k = 0; k < rvecs.size(); ++k) {
+            if (tvecs[k].at<double>(2) <= 0.0) continue;
+
+            std::vector<cv::Point2f> projected;
+            cv::projectPoints(obj_pts, rvecs[k], tvecs[k], K_, D_, projected);
+
+            double sum_error = 0.0;
+            for (size_t i = 0; i < projected.size(); ++i) {
+                sum_error += cv::norm(projected[i] - ordered[i]);
+            }
+
+            errors[k] = sum_error / static_cast<double>(projected.size());
+            min_error = std::min(min_error, errors[k]);
+        }
+
+        if (!std::isfinite(min_error)) return false;      // 没有任何有效解
+
+        int selected = -1;
+        double best_continuity = std::numeric_limits<double>::infinity();
+
+        for (size_t k = 0; k < rvecs.size(); ++k) {
+            if (!std::isfinite(errors[k]) || errors[k] > min_error + 0.5) {
+                continue;
+            }
+
+            // 没有上一帧位姿：取重投影误差最小的那个
+            if (!has_prev) {
+                if (selected < 0 || errors[k] < errors[selected]) {
+                    selected = static_cast<int>(k);
+                }
+                continue;
+            }
+
+            cv::Mat previous_rotation;
+            cv::Mat candidate_rotation;
+            cv::Rodrigues(rvec_prev, previous_rotation);
+            cv::Rodrigues(rvecs[k], candidate_rotation);
+
+            cv::Mat relative_rotation =
+                        previous_rotation.t() * candidate_rotation;
+            cv::Mat relative_rvec;
+            cv::Rodrigues(relative_rotation, relative_rvec);
+
+            const double angle_delta = cv::norm(relative_rvec);
+            const double dx = tvecs[k].at<double>(0) - tvec_prev.at<double>(0);
+            const double dy = tvecs[k].at<double>(1) - tvec_prev.at<double>(1);
+            const double dz = tvecs[k].at<double>(2) - tvec_prev.at<double>(2);
+            const double position_delta = std::sqrt(dx*dx + dy*dy + dz*dz);
+
+            const double score =
+                        position_delta * position_delta / (0.10 * 0.10) +
+                        angle_delta * angle_delta / (0.15 * 0.15);
+
+            if (score < best_continuity) {
+                        best_continuity = score;
+                        selected = static_cast<int>(k);
+            }
+        }
+
+        if (selected < 0) {
+            return false;
+        }
+
+        const double err = errors[selected];
+        // 位姿不可信就丢弃（0 = 关闭）—— 先校验，再写输出
+        if (pair_max_reproj_ > 0.0 && err > pair_max_reproj_) return false;
+
+        *rvec = rvecs[selected].clone();
+        *tvec = tvecs[selected].clone();
+        if (mean_err) *mean_err = err;
+
+        ROS_INFO_THROTTLE(1.0, "reproj: mean=%.2f px", err);
+        return true;
     }
 
 
@@ -905,11 +1057,15 @@ private:
     //装甲板实际大小，单位：米
     float w_big_;
     float h_big_;
+    float w_small_;
+    float h_small_;
     //物理点
     std::vector<cv::Point3f> object_points_big_;
+    std::vector<cv::Point3f> object_points_small_;
     tf2_ros::TransformBroadcaster tf_broadcaster_;
     cv::Mat last_tf_rvec_, last_tf_tvec_;
     bool have_last_tf_pose_ = false;
+    double tf_assoc_gate_m_;    // 锁定门限，米（0 = 只按重投影误差选）
 
     ros::Publisher marker_pub_;
     ros::Publisher det_pub_;
@@ -917,6 +1073,41 @@ private:
     // //放大
     // double zoom_;
     // cv::Mat out_img_;    //没效果，数字大还会卡，待查
+
+    bool nn_mode_;
+    NnDetector nn_;
+    float color_thr_        ;
+    float num_thr_          ;
+    float score_thr_        ;  // 总分是 color×number 乘积，下限 = 0.3*0.3
+    float nms_iou_          ;  // 去重 IoU 阈值
+    float large_aspect_thr_ ;
+
+    // ===== 单帧耗时统计（滑窗 300 帧，每 2 秒打印一次）=====
+    std::deque<double> proc_buf_, delay_buf_;
+    ros::WallTime stat_t_ = ros::WallTime::now();
+
+    void recordStat(double proc_ms, double delay_ms)
+    {
+        proc_buf_.push_back(proc_ms);
+        delay_buf_.push_back(delay_ms);
+        while (proc_buf_.size() > 300) { proc_buf_.pop_front(); delay_buf_.pop_front(); }
+
+        if ((ros::WallTime::now() - stat_t_).toSec() < 2.0) return;
+        stat_t_ = ros::WallTime::now();
+
+        std::deque<double> sorted(proc_buf_);
+        std::sort(sorted.begin(), sorted.end());
+
+        double psum = 0.0, dsum = 0.0;
+        for (double x : proc_buf_)  psum += x;
+        for (double x : delay_buf_) dsum += x;
+
+        const size_t n = sorted.size();
+        const size_t i95 = std::min(n - 1, static_cast<size_t>(0.95 * static_cast<double>(n)));
+
+        ROS_INFO("[stat] proc mean=%.2f P95=%.2f max=%.2f ms | delay mean=%.1f ms | n=%zu",
+                 psum / n, sorted[i95], sorted.back(), dsum / n, n);
+    }
 };
 
 int main(int argc, char** argv){

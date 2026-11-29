@@ -1,0 +1,37 @@
+<launch>
+  <!--
+    一条命令启动整套流程：ft_detector（检测） → ft_tracker（跟踪 + 目标选择）
+
+    用法：
+      roslaunch ft_detector full_system.launch                      # 默认 nn 模式
+      roslaunch ft_detector full_system.launch nn_mode:=false       # 传统 HSV 模式
+      roslaunch ft_detector full_system.launch bag:=$(find ft_detector)/../../tf/blue_1.bag
+  -->
+
+  <!-- ===== 可调参数（都不硬编码在代码里）===== -->
+  <arg name="nn_mode"        default="true"   doc="true=神经网络 false=传统 HSV"/>
+  <arg name="bag"            default=""       doc="可选：同时播放的 bag 路径"/>
+  <arg name="bag_rate"       default="1.0"    doc="bag 播放倍速"/>
+  <arg name="use_sim_time"   default="true"   doc="跟随 bag 时钟"/>
+
+  <param name="/use_sim_time" value="$(arg use_sim_time)"/>
+
+  <!-- ===== 检测节点 ===== -->
+  <node pkg="ft_detector" type="ft_detector_node" name="ft_detector" output="screen">
+    <rosparam command="load" file="$(find ft_detector)/config/detector.yaml"/>
+    <!-- 模型路径与模式由 launch 控制，yaml 里只放算法参数 -->
+    <param name="model_path" value="$(find ft_detector)/model/armor.onnx"/>
+    <param name="nn_mode"    value="$(arg nn_mode)"/>
+  </node>
+
+  <!-- ===== 跟踪节点 =====
+       tracker_node 用全局 NodeHandle 读参数（nh_.param），
+       所以 tracker.yaml 必须加载到顶层命名空间，不能放进 <node> 里 -->
+  <rosparam command="load" file="$(find ft_tracker)/config/tracker.yaml"/>
+  <node pkg="ft_tracker" type="ft_tracker_node" name="ft_tracker" output="screen"/>
+
+  <!-- ===== 可选：数据源 ===== -->
+  <node if="$(eval arg('bag') != '')"
+        pkg="rosbag" type="play" name="player" output="screen"
+        args="$(arg bag) -r $(arg bag_rate) --clock"/>
+</launch>

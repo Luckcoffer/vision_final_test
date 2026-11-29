@@ -24,7 +24,7 @@ dictitems:
       max_angle_diff: 5.0
       max_armor_ar: 3.0
       max_dy: 1.0
-      max_gap_ratio: 3.0
+      max_gap_ratio: 6.0
       max_height_diff: 0.1
       max_reproj_err: 0.0
       min_armor_ar: 0.0
@@ -48,7 +48,7 @@ dictitems:
   max_angle_diff: 5.0
   max_armor_ar: 3.0
   max_dy: 1.0
-  max_gap_ratio: 3.0
+  max_gap_ratio: 6.0
   max_height_diff: 0.1
   max_reproj_err: 0.0
   min_armor_ar: 0.0

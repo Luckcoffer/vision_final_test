@@ -4,6 +4,7 @@
 #include <ft_tracker/Track.h>
 #include <geometry_msgs/Point.h>
 #include <cmath>
+#include <deque>
 #include <algorithm>
 #include <opencv2/video/tracking.hpp>
 #include <visualization_msgs/Marker.h>
@@ -20,6 +21,14 @@ public:
         R_ = nh_.param<double>("R",0.02);
         Q_ = nh_.param<double>("Q", 1.0);
         assoc_gate_m_ = nh_.param<double>("assoc_gate_m", 0.3);
+
+        v_init_var_        = nh_.param<double>("v_init_var",        4.0);
+        innovation_gate_   = nh_.param<double>("innovation_gate",   9.0);
+        vmax_              = nh_.param<double>("vmax",              6.0);
+        lost_reset_frames_ = nh_.param<int>   ("lost_reset_frames", 3);
+
+        ROS_INFO("tracker cfg: T=%.2f R=%.3f Q=%.2f gate=%.2f | v_init_var=%.1f innov_gate=%.1f vmax=%.1f lost_reset=%d",
+                 T_, R_, Q_, assoc_gate_m_, v_init_var_, innovation_gate_, vmax_, lost_reset_frames_);
 
         last_stamp_.init();
         kf_.init(6, 3, 0, CV_64F);
@@ -59,9 +68,42 @@ private:
     ros::Publisher marker_pub_;
     ros::Publisher track_pub_;
     int lost_count_ ;
+    double v_init_var_;         // 速度初始方差
+    double innovation_gate_;    // 新息检验阈值（马氏距离²）
+    double vmax_;               // 速度上限 m/s
+    int    lost_reset_frames_;  // 连续失配多少帧后重新初始化
+
+    // ===== 单帧耗时统计（滑窗 300 帧，每 2 秒打印一次）=====
+    std::deque<double> proc_buf_, delay_buf_;
+    ros::WallTime stat_t_ = ros::WallTime::now();
+
+    void recordStat(double proc_ms, double delay_ms)
+    {
+        proc_buf_.push_back(proc_ms);
+        delay_buf_.push_back(delay_ms);
+        while (proc_buf_.size() > 300) { proc_buf_.pop_front(); delay_buf_.pop_front(); }
+
+        if ((ros::WallTime::now() - stat_t_).toSec() < 2.0) return;
+        stat_t_ = ros::WallTime::now();
+
+        std::deque<double> sorted(proc_buf_);
+        std::sort(sorted.begin(), sorted.end());
+
+        double psum = 0.0, dsum = 0.0;
+        for (double x : proc_buf_)  psum += x;
+        for (double x : delay_buf_) dsum += x;
+
+        const size_t n = sorted.size();
+        const size_t i95 = std::min(n - 1, static_cast<size_t>(0.95 * static_cast<double>(n)));
+
+        ROS_INFO("[stat] proc mean=%.3f P95=%.3f max=%.3f ms | delay mean=%.1f ms | n=%zu",
+                 psum / n, sorted[i95], sorted.back(), dsum / n, n);
+    }
     
 
     void detectionMsgCallBack(const ft_detection::DetectionFrameConstPtr &msg){
+        const ros::WallTime t_begin = ros::WallTime::now();
+
         // if(msg->detections.size() > 1){
         //     const auto best = std::min_element(msg->detections.begin(), msg->detections.end(),
         //         [](const ft_detection::Detection& A, const ft_detection::Detection& B) { return A.mean_err < B.mean_err; });
@@ -71,14 +113,13 @@ private:
         //丢帧处理
         if(msg->detections.empty()){
             ++lost_count_;
-            if(lost_count_ > 20){
+            if(lost_count_ > lost_reset_frames_){
                 init_sign_ = false;
                 lost_count_ = 0;
             }
         }
         // ① 首帧：初始化
         if(init_sign_ == false ){
-            ROS_INFO("2");
             if(msg->detections.empty()) return;
             const auto best = std::min_element(msg->detections.begin(), msg->detections.end(),
                 [](const ft_detection::Detection& A, const ft_detection::Detection& B) { return A.mean_err < B.mean_err; });
@@ -89,9 +130,9 @@ private:
                      locked_.pose.position.z,
                      0, 0, 0);                     // 速度先给 0
             cv::setIdentity(kf_.errorCovPost, cv::Scalar::all(1.0));
-            kf_.errorCovPost.at<double>(3,3) = 100.0;      // 速度很不确定
-            kf_.errorCovPost.at<double>(4,4) = 100.0;
-            kf_.errorCovPost.at<double>(5,5) = 100.0;
+            kf_.errorCovPost.at<double>(3,3) = v_init_var_;      // 速度不确定度
+            kf_.errorCovPost.at<double>(4,4) = v_init_var_;
+            kf_.errorCovPost.at<double>(5,5) = v_init_var_;
             init_sign_ = true;
             last_stamp_ = msg->header.stamp;
             predicted_ = locked_;
@@ -121,13 +162,20 @@ private:
         kf_.predict();
 
         //锁定
+        // 关联参考：predict 之后的当前时刻估计（不能用 predicted_，它超前 T_ 秒）
+        const double* xp = kf_.statePre.ptr<double>(0);
+        const double px = xp[0];
+        const double py = xp[1];
+        const double pz = xp[2];
+
         int best_idx = -1; double best_d2 = 1e18;
         const double gate2 = assoc_gate_m_ * assoc_gate_m_;
         if(!msg->detections.empty()){
             for(size_t i = 0; i < msg->detections.size(); i++){
-                double tx = msg->detections[i].pose.position.x - predicted_.pose.position.x;
-                double ty = msg->detections[i].pose.position.y - predicted_.pose.position.y;
-                double tz = msg->detections[i].pose.position.z - predicted_.pose.position.z;
+                ROS_INFO("%ld", i);
+                double tx = msg->detections[i].pose.position.x - px;
+                double ty = msg->detections[i].pose.position.y - py;
+                double tz = msg->detections[i].pose.position.z - pz;
                 const double d2 = tx*tx + ty*ty + tz*tz;
                 if(d2 < gate2 && d2 < best_d2){
                     best_d2 = d2;
@@ -137,22 +185,65 @@ private:
         }
 
         // 修正 
-        const bool matched = (best_idx >= 0);
+        bool matched = (best_idx >= 0);
         if(matched){
-            locked_ = msg->detections[best_idx];
-            cv::Mat z_mat = (cv::Mat_<double>(3, 1) << locked_.pose.position.x, 
-                                                       locked_.pose.position.y,
-                                                       locked_.pose.position.z);
-            kf_.correct(z_mat);   // 修正 
-            lost_count_ = 0;
+            const ft_detection::Detection& cand = msg->detections[best_idx];
+            cv::Mat z_mat = (cv::Mat_<double>(3, 1) << cand.pose.position.x,
+                                                       cand.pose.position.y,
+                                                       cand.pose.position.z);
+
+            // 新息检验：离群观测不参与修正，避免一步把状态拉飞
+            if (innovation_gate_ > 0.0) {
+                const cv::Mat y  = z_mat - kf_.statePre.rowRange(0, 3);          // 残差 3x1
+                const cv::Mat S  = kf_.errorCovPre(cv::Rect(0, 0, 3, 3))
+                                 + kf_.measurementNoiseCov;                      // 3x3
+                const cv::Mat md2 = y.t() * S.inv() * y;                         // 1x1
+                const double d2   = md2.at<double>(0, 0);
+                if (d2 > innovation_gate_) {
+                    ROS_WARN_THROTTLE(1.0, "新息超限 %.1f (>%.1f)，丢弃本次观测",
+                                      d2, innovation_gate_);
+                    matched = false;
+                }
+            }
+
+            if (matched) {
+                locked_ = cand;
+                kf_.correct(z_mat);   // 修正 
+                lost_count_ = 0;
+                ROS_INFO("locked x=%.4f y=%.4f z=%.4f", locked_.pose.position.x,
+                                                        locked_.pose.position.y,
+                                                        locked_.pose.position.z);
+            }
         }
         else{
             ++lost_count_;
+            // 长时间关联失败 → 放弃当前轨迹，等有检测时重新初始化
+            if(lost_count_ > lost_reset_frames_){
+                init_sign_ = false;
+                lost_count_ = 0;
+            }
         }
 
-        const cv::Mat& x = matched ? kf_.statePost : kf_.statePre;
-        cv::Vec3d p(x.ptr<double>(0));
-        cv::Vec3d v(x.ptr<double>(3));
+        cv::Mat& xs = matched ? kf_.statePost : kf_.statePre;
+
+        // 速度物理限幅：防止发散后 predict 一路外推
+        if (vmax_ > 0.0) {
+            const double vx = xs.at<double>(3);
+            const double vy = xs.at<double>(4);
+            const double vz = xs.at<double>(5);
+            const double vn = std::sqrt(vx*vx + vy*vy + vz*vz);
+            ROS_INFO("v: %lf", vn);
+            if (vn > vmax_) {
+                ROS_WARN_THROTTLE(1.0, "速度超限 %.1f (>%.1f)，丢弃本次观测", vn, vmax_);
+                const double k = vmax_ / vn;
+                xs.at<double>(3) *= k;
+                xs.at<double>(4) *= k;
+                xs.at<double>(5) *= k;
+            }
+        }
+
+        cv::Vec3d p(xs.ptr<double>(0));
+        cv::Vec3d v(xs.ptr<double>(3));
 
         cv::Vec3d p_lead = p + v * T_;   // T 默认 0.1 s
         predicted_.pose.position.x = p_lead[0];
@@ -164,7 +255,12 @@ private:
         //====Rsiz====
         publishMarker(msg->header, predicted_.pose.position);
         publishTrack(msg->header, p, v, matched);
-        ROS_INFO("1");
+        ROS_INFO("pred x=%.4f y=%.4f z=%.4f", predicted_.pose.position.x,
+                                              predicted_.pose.position.y,
+                                              predicted_.pose.position.z);
+
+        recordStat((ros::WallTime::now() - t_begin).toSec() * 1000.0,
+                   (ros::Time::now() - msg->header.stamp).toSec() * 1000.0);
     }
 
     //返回速度向量
