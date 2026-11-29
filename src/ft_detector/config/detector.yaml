@@ -45,7 +45,7 @@ bar_min_fill: 0.0           # 填充率下限，0 = 关闭
 tf_assoc_gate_m: 0.8
 
 # ==== 模型 =====
-nn_mode: false
+nn_mode: true
 color_thr: 0.3
 num_thr: 0.3
 score_thr: 0.06

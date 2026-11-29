@@ -424,7 +424,8 @@ private:
                 const cv::Point2f ctr = (ordered[0] + ordered[1] + ordered[2] + ordered[3]) * 0.25f;
                 cv::circle(debug_, ctr, 3, cv::Scalar(0, 255, 255), -1);   // 黄色中心点
                 char txt[64];
-                std::snprintf(txt, sizeof(txt), "ar=%.2f", ar);
+                std::snprintf(txt, sizeof(txt), "id=%d big=%d", id, static_cast<int>(is_large));
+                ++id;
 
                 cv::putText(debug_, txt,
                             cv::Point(static_cast<int>(ctr.x) - 40, static_cast<int>(ctr.y) - 40),
